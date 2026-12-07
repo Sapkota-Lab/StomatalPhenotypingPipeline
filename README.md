@@ -1,7 +1,50 @@
 # Stomatal Phenotyping Pipeline
 
-Automated per-stoma detection, confidence assessment, morphometry, and
-phenotyping in high-resolution microscope images.
+Finds stomata in tomato leaf microscopy and scores how much to trust each
+detection, so people only review the uncertain ones. Built in Dr. Manoj
+Sapkota's Horticultural Crop Breeding & Genetics Lab, University of Kentucky.
+
+![Expert-traced stomatal complex](deliverables/_report_assets/manual_mask_example.png)
+
+## Results
+
+| What | Result | Source |
+|---|---|---|
+| Training data | 1,003 expert boxes, 32 images, 16 tomato varieties | [`docs/ANNOTATION_DATASET.md`](docs/ANNOTATION_DATASET.md) |
+| Split | Whole varieties held out: 10 train, 3 validation, 3 test | same |
+| Detector | Published StomaQuant YOLOv12 checkpoint, fine-tuned 100 epochs on UK's LCC GPU cluster | [`cluster/lcc_finetune.sbatch`](cluster/lcc_finetune.sbatch) |
+| Test (3 unseen varieties) | mAP50 0.882, precision 0.814, recall 0.812 (tile-level, 264 tiles) | [`summary.json`](validation_artifacts/annotated_v1_test/summary.json) |
+| Review tier (full images) | recall 0.934, precision 0.538 | [`docs/ANNOTATION_DATASET.md`](docs/ANNOTATION_DATASET.md) |
+| Auto-accept tier (full images) | precision 0.897, recall 0.330 | same |
+| Production run (SLURM job 5380067) | 5,633 candidates: 325 accepted, 1,495 review, 3,813 rejected | [`run_manifest.json`](validation_artifacts/tomato_production_v1/run_manifest.json) |
+
+![Precision-recall curve on held-out varieties](validation_artifacts/annotated_v1_test/BoxPR_curve.png)
+
+## How it works
+
+1. **Label.** Expert bounding boxes drawn in a zoomable annotator (`box_annotator.py`).
+2. **Split without leakage.** Each variety, with both its watered and drought-stressed images, lands in exactly one split (`build_annotated_dataset.py`).
+3. **Fine-tune.** YOLOv12 on 1024-px tiles, run on the cluster (`cluster/lcc_finetune.sbatch`).
+4. **Calibrate.** Platt scaling is fit on the validation plants, then frozen and checked on the untouched test plants. Two thresholds set the review and auto-accept tiers (`calibrate_tomato_confidence.py`).
+5. **Run and record.** Every candidate goes into a per-stoma ledger with its score, tier and plant metadata. Each run writes a manifest with SHA-256 hashes of the model, calibration and inputs (`write_run_manifest.py`).
+
+## What didn't work
+
+- A pose-keypoint model, tested on 968 expert-labeled dicot stomata, could not tell small stomata from look-alikes.
+- Leave-one-species-out adaptation of StomaQuant reached a best F1 of only 0.107 on unseen species.
+- A benchmark harness was checked first by reproducing a published detector's F1 of 0.99 on 765 expert boxes from its own test set; the same detector's confidence did not transfer to tomato.
+
+Details: [`VALIDATION_REPORT.md`](VALIDATION_REPORT.md) and [`MODEL_RESEARCH.md`](MODEL_RESEARCH.md).
+
+## Limits
+
+- Test metrics are tile-level; some test boxes appear in more than one tile.
+- The auto-accept tier is precise but misses about two-thirds of stomata. Use the review tier for counts that need a person in the loop.
+- Boxes locate stomata; they do not measure stomatal area. Area needs validated masks (in progress).
+
+---
+
+# Developer guide
 
 ## Project direction
 
@@ -22,7 +65,10 @@ stomatal-area comparisons, thermal join, and replication limits are defined in
 `Regular` means watered (100 mL) and `Control` means not watered /
 drought-stressed (0 mL).
 
-## Current detection baseline
+## Earlier baseline: three-detector ensemble
+
+This was the starting point before the tomato fine-tune. Production runs now use
+the fine-tuned model described at the top of this README.
 
 `ensemble_stomata_engine.py` combines three stomata-specific detectors:
 
@@ -104,7 +150,7 @@ from the original, read-only workbook with:
 
 ```bash
 .venv/bin/python import_stomata_metadata.py \
-  --workbook /Users/lenquanhone/Downloads/Stomata.xlsx
+  --workbook path/to/Stomata.xlsx
 ```
 
 Use `image_metadata.csv` as the metadata input to the annotation dataset
