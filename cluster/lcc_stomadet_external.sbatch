@@ -2,7 +2,7 @@
 # Native-resolution two-stage adaptation using only public expert labels.
 
 #SBATCH --job-name=stomadet-external
-#SBATCH --account=REPLACE_WITH_UKY_PROJECT_ACCOUNT
+#SBATCH --account=gol_msa520_uksr
 #SBATCH --partition=A2V80_ICE56M256_L
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -15,12 +15,16 @@
 
 set -euo pipefail
 
-module purge
+module --force purge
+module load ccs/conda/python-3.10.12
 module load ccs/cuda/12.2.0_535.54.03
 
 PROJECT_ROOT="${PROJECT_ROOT:-$SLURM_SUBMIT_DIR}"
 cd "$PROJECT_ROOT"
 source .venv/bin/activate
+
+export YOLO_CONFIG_DIR="$PROJECT_ROOT/.ultralytics"
+mkdir -p "$YOLO_CONFIG_DIR"
 
 python build_external_mixed_dataset.py \
   --output training_data/external_mixed_tiled640 \
