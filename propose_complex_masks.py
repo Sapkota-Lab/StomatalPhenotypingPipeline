@@ -106,10 +106,70 @@ def select_complex_mask(
     return max(candidates, key=lambda row: row["selection_rank"]) if candidates else None
 
 
-def select_prompted_mask(result, expert_box: np.ndarray) -> dict | None:
-    if result.masks is None or len(result.masks.data) == 0:
-        return None
-    mask = result.masks.data[0].detach().cpu().numpy() > 0.5
+def scale_box(box: np.ndarray, scale: float) -> np.ndarray:
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError(f"Box prompt scale must be positive, got {scale}")
+    center_x = 0.5 * (float(box[0]) + float(box[2]))
+    center_y = 0.5 * (float(box[1]) + float(box[3]))
+    half_width = 0.5 * (float(box[2]) - float(box[0])) * scale
+    half_height = 0.5 * (float(box[3]) - float(box[1])) * scale
+    return np.asarray(
+        [
+            center_x - half_width,
+            center_y - half_height,
+            center_x + half_width,
+            center_y + half_height,
+        ],
+        dtype=float,
+    )
+
+
+def select_center_component(
+    mask: np.ndarray,
+    expert_box: np.ndarray,
+) -> np.ndarray:
+    mask_u8 = mask.astype(np.uint8)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        mask_u8,
+        connectivity=8,
+    )
+    if num_labels <= 1:
+        return mask_u8
+    height, width = mask_u8.shape
+    center_x = min(
+        width - 1,
+        max(0, round(0.5 * (float(expert_box[0]) + float(expert_box[2])))),
+    )
+    center_y = min(
+        height - 1,
+        max(0, round(0.5 * (float(expert_box[1]) + float(expert_box[3])))),
+    )
+    label = int(labels[center_y, center_x])
+    if label > 0:
+        return (labels == label).astype(np.uint8)
+    largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return (labels == largest).astype(np.uint8)
+
+
+def prompted_geometry_method(
+    box_prompt_scale: float,
+    center_component: bool,
+    geometry_mode: str,
+) -> str:
+    if not math.isfinite(box_prompt_scale) or box_prompt_scale <= 0:
+        raise ValueError("Box prompt scale must be finite and positive")
+    parts = [geometry_mode]
+    if center_component:
+        parts.append("center_cc")
+    parts.append("clip_margin_10pct_per_side")
+    parts.append(f"prompt_scale_{float(box_prompt_scale)!r}")
+    return "_".join(parts)
+
+
+def prompted_polygon(mask, expert_box, center_component, geometry_mode):
+    """Clip with 10% margin on each side and extract the exported contour."""
+    if geometry_mode not in {"convex_hull", "external_contour"}:
+        raise ValueError(f"Unsupported geometry mode: {geometry_mode}")
     height, width = mask.shape
     box_width = expert_box[2] - expert_box[0]
     box_height = expert_box[3] - expert_box[1]
@@ -117,14 +177,49 @@ def select_prompted_mask(result, expert_box: np.ndarray) -> dict | None:
     top = max(0, math.floor(expert_box[1] - 0.1 * box_height))
     right = min(width, math.ceil(expert_box[2] + 0.1 * box_width))
     bottom = min(height, math.ceil(expert_box[3] + 0.1 * box_height))
-    clipped = np.zeros_like(mask)
-    clipped[top:bottom, left:right] = mask[top:bottom, left:right]
-    y_coordinates, x_coordinates = np.nonzero(clipped)
-    if len(x_coordinates) < 3:
-        return None
-    points = np.column_stack((x_coordinates, y_coordinates)).astype(np.float32)
-    polygon = cv2.convexHull(points).reshape(-1, 2).astype(float)
+    clipped = np.zeros_like(mask, dtype=np.uint8)
+    clipped[top:bottom, left:right] = mask[top:bottom, left:right].astype(
+        np.uint8
+    )
+    if center_component:
+        clipped = select_center_component(clipped, expert_box)
+    if geometry_mode == "convex_hull":
+        y_coordinates, x_coordinates = np.nonzero(clipped)
+        if len(x_coordinates) < 3:
+            return None
+        points = np.column_stack((x_coordinates, y_coordinates)).astype(
+            np.float32
+        )
+        polygon = cv2.convexHull(points).reshape(-1, 2).astype(float)
+    else:
+        contours, _ = cv2.findContours(
+            clipped,
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE,
+        )
+        if not contours:
+            return None
+        largest = max(contours, key=cv2.contourArea)
+        polygon = largest.reshape(-1, 2).astype(float)
     if len(polygon) < 3:
+        return None
+    return polygon
+
+
+def select_prompted_mask(
+    result,
+    expert_box: np.ndarray,
+    *,
+    center_component: bool = False,
+    geometry_mode: str = "convex_hull",
+) -> dict | None:
+    if geometry_mode not in {"convex_hull", "external_contour"}:
+        raise ValueError(f"Unsupported geometry mode: {geometry_mode}")
+    if result.masks is None or len(result.masks.data) == 0:
+        return None
+    mask = result.masks.data[0].detach().cpu().numpy() > 0.5
+    polygon = prompted_polygon(mask, expert_box, center_component, geometry_mode)
+    if polygon is None:
         return None
     predicted_box = np.asarray([
         polygon[:, 0].min(),
@@ -228,6 +323,13 @@ def main() -> None:
     parser.add_argument("--max-per-image", type=int, default=8)
     parser.add_argument("--seed", type=int, default=20260729)
     parser.add_argument("--padding", type=float, default=0.75)
+    parser.add_argument("--box-prompt-scale", type=float, default=1.0)
+    parser.add_argument(
+        "--geometry-mode",
+        choices=("convex_hull", "external_contour"),
+        default="convex_hull",
+    )
+    parser.add_argument("--center-component", action="store_true")
     parser.add_argument("--confidence", type=float, default=0.01)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--limit", type=int)
@@ -273,12 +375,14 @@ def main() -> None:
             for crop, metadata in zip(crops, crop_metadata):
                 item, left, top, _right, _bottom = metadata
                 box = item["box"]
-                prompt = [[
+                expert_crop_box = np.asarray([
                     box["x1"] - left,
                     box["y1"] - top,
                     box["x2"] - left,
                     box["y2"] - top,
-                ]]
+                ], dtype=float)
+                prompt_box = scale_box(expert_crop_box, args.box_prompt_scale)
+                prompt = [prompt_box.tolist()]
                 result = model.predict(
                     crop,
                     bboxes=prompt,
@@ -306,7 +410,12 @@ def main() -> None:
                 box["y2"] - top,
             ])
             selected = (
-                select_prompted_mask(result, expert_crop_box)
+                select_prompted_mask(
+                    result,
+                    expert_crop_box,
+                    center_component=args.center_component,
+                    geometry_mode=args.geometry_mode,
+                )
                 if is_prompted_sam
                 else select_complex_mask(result, expert_crop_box)
             )
@@ -348,9 +457,16 @@ def main() -> None:
                     else "stomaquant_yolov12seg_class_0"
                 ),
                 "geometry_method": (
-                    "convex_hull_of_prompted_mask_clipped_to_110pct_expert_box"
+                    prompted_geometry_method(
+                        args.box_prompt_scale,
+                        args.center_component,
+                        args.geometry_mode,
+                    )
                     if is_prompted_sam
                     else "native_segmentation_polygon"
+                ),
+                "box_prompt_scale": (
+                    args.box_prompt_scale if is_prompted_sam else None
                 ),
                 "model_path": str(args.model),
                 "model_sha256": model_hash,
