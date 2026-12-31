@@ -5,6 +5,7 @@ import numpy as np
 from refine_sam2_prompt_scale import (
     collapse_guardrail_pick,
     geometry_mask,
+    score_prediction,
     make_plant_folds,
     summarize_metrics,
     tightness_step_pick,
@@ -12,6 +13,25 @@ from refine_sam2_prompt_scale import (
 
 
 class RefineSam2PromptScaleTests(unittest.TestCase):
+    def test_polygon_endpoint_and_missing_masks(self):
+        manual = [[102,202], [106,202], [106,206], [102,206]]
+        ref = np.zeros((10,10), np.uint8)
+        ref[2:7,2:7] = 1
+        raw = np.zeros_like(ref)
+        raw[2:8,2:8] = 1
+        def score():
+            return score_prediction(raw, np.array([1,1,8,8]), "external_contour",
+                                    manual, ref, 100, 200)
+        row = score()
+        self.assertEqual(row["manual_area"], 16)
+        self.assertEqual(row["pred_area"], 25)
+        self.assertEqual(row["abs_pct_err"], 56.25)
+        self.assertAlmostEqual(row["raster_abs_pct_err"], 44)
+        self.assertAlmostEqual(row["iou"], 25 / 36)
+        raw[:] = 0
+        self.assertTrue(score()["missing_prediction"])
+        self.assertEqual(score()["abs_pct_err"], 100)
+
     def test_make_plant_folds_are_disjoint_and_complete(self):
         plants = [f"P{i:02d}" for i in range(12)]
         folds = make_plant_folds(plants, n_folds=5)

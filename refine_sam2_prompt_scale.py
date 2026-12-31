@@ -16,10 +16,11 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from complex_mask_annotator import balanced_queue
+from validate_complex_masks import compare_polygons, shape_metrics
 from propose_complex_masks import (
     crop_bounds,
     scale_box,
-    select_center_component,
+    prompted_polygon,
 )
 
 
@@ -43,43 +44,38 @@ def find_image(root: Path, filename: str) -> Path:
     return matches[0]
 
 
-def clip_mask(mask: np.ndarray, box: np.ndarray, pad_frac: float = 0.10) -> np.ndarray:
-    h, w = mask.shape
-    bw = float(box[2] - box[0])
-    bh = float(box[3] - box[1])
-    l = max(0, math.floor(float(box[0]) - pad_frac * bw))
-    t = max(0, math.floor(float(box[1]) - pad_frac * bh))
-    r = min(w, math.ceil(float(box[2]) + pad_frac * bw))
-    b = min(h, math.ceil(float(box[3]) + pad_frac * bh))
-    out = np.zeros_like(mask, dtype=np.uint8)
-    out[t:b, l:r] = mask[t:b, l:r].astype(np.uint8)
+def geometry_mask(mask_u8, expert_box, geometry_mode):
+    polygon = prompted_polygon(mask_u8, expert_box, True, geometry_mode)
+    return rasterize(mask_u8.shape, polygon)
+
+
+def rasterize(shape, polygon):
+    out = np.zeros(shape, dtype=np.uint8)
+    if polygon is not None:
+        cv2.fillPoly(out, [polygon.astype(np.int32)], 1)
     return out
 
 
-def geometry_mask(
-    mask_u8: np.ndarray,
-    expert_box: np.ndarray,
-    geometry_mode: str,
-) -> np.ndarray:
-    cc = select_center_component(clip_mask(mask_u8, expert_box, 0.10), expert_box)
-    if geometry_mode == "convex_hull":
-        ys, xs = np.nonzero(cc)
-        if len(xs) < 3:
-            return np.zeros_like(cc)
-        pts = np.column_stack((xs, ys)).astype(np.float32)
-        hull = cv2.convexHull(pts).astype(np.int32)
-        out = np.zeros_like(cc)
-        cv2.fillPoly(out, [hull], 1)
-        return out
-    if geometry_mode == "external_contour":
-        contours, _ = cv2.findContours(cc, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not contours:
-            return np.zeros_like(cc)
-        largest = max(contours, key=cv2.contourArea)
-        out = np.zeros_like(cc)
-        cv2.drawContours(out, [largest], -1, 1, thickness=cv2.FILLED)
-        return out
-    raise ValueError(f"Unsupported geometry_mode: {geometry_mode}")
+def score_prediction(raw, box, mode, manual, manual_mask, left, top):
+    """Use the release validator on full-image polygons; retain old pixel counts."""
+    polygon = prompted_polygon(raw, box, True, mode)
+    mask = rasterize(raw.shape, polygon)
+    raster = eval_mask(mask, manual_mask)
+    area = shape_metrics(manual)["area_px2"]
+    if area <= 0:
+        raise ValueError("Manual area must be positive")
+    # Empty predictions must count as complete misses, never disappear.
+    points = [] if polygon is None else (polygon + [left, top]).tolist()
+    scores = compare_polygons(manual, points) if points else {}
+    row = dict(raster)
+    for key in ("manual_area", "pred_area", "rel_area_err", "abs_pct_err"):
+        row["raster_" + key] = raster[key]
+    row.update(manual_area=area, pred_area=scores.get("proposed_area_px2", 0.0),
+               rel_area_err=scores.get("relative_area_error", -1.0),
+               abs_pct_err=scores.get("absolute_percentage_area_error", 100.0),
+               iou=scores.get("mask_iou", 0.0), dice=scores.get("mask_dice", 0.0),
+               missing_prediction=not points)
+    return row
 
 
 def eval_mask(pred: np.ndarray, manual: np.ndarray) -> dict[str, float]:
@@ -350,11 +346,15 @@ def main() -> None:
                         f"areas={[int(m.sum()) for m in mms]}",
                         flush=True,
                     )
+                if len(mms) != 3 or len(mscores) != 3:
+                    raise ValueError("Expected exactly three SAM2 masks and scores")
                 best_score_idx = int(np.argmax(mscores))
                 best_oracle = None
                 for k in range(mms.shape[0]):
-                    gm = geometry_mask(mms[k], ebox, "external_contour")
-                    ev = eval_mask(gm, manual_mask)
+                    ev = score_prediction(mms[k], ebox, "external_contour",
+                                          item["polygon"], manual_mask, left, top)
+                    ev.update(slot=k, scale=mm_scale, image=img_name,
+                              in_random_queue=item["in_random_queue"])
                     ev.update(
                         object_id=oid,
                         plant_unit_id=item["plant_unit_id"],
@@ -378,8 +378,8 @@ def main() -> None:
                 )
                 raw_m = smasks[0]
                 for mode in ("external_contour", "convex_hull"):
-                    gm = geometry_mask(raw_m, ebox, mode)
-                    ev = eval_mask(gm, manual_mask)
+                    ev = score_prediction(raw_m, ebox, mode, item["polygon"],
+                                          manual_mask, left, top)
                     ev.update(
                         object_id=oid,
                         image=img_name,
@@ -391,8 +391,8 @@ def main() -> None:
                         geometry_mode=mode,
                         box_area=box_area,
                         box_aspect_ratio=box_ar,
-                        manual_box_ratio=float(manual_mask.sum()) / max(1.0, box_area),
-                        fill_ratio=float(gm.sum()) / max(1.0, box_area),
+                        manual_box_ratio=ev["manual_area"] / max(1.0, box_area),
+                        fill_ratio=ev["raster_pred_area"] / max(1.0, box_area),
                         sam_score=float(sscores[0]),
                     )
                     per_obj_by_mode[mode][oid][sc] = ev
@@ -466,7 +466,19 @@ def main() -> None:
             flush=True,
         )
 
+    with (args.output_dir / "multimask_per_object.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["method", *mm_rows["box75_mm_2"][0]])
+        writer.writeheader()
+        for method, records in sorted(mm_rows.items()):
+            for record in records:
+                writer.writerow(dict(record, method=method))
     out_json = {
+        "area_endpoint": "validate_complex_masks.compare_polygons (px2)",
+        "raster_area_diagnostic": {
+            method: summarize_metrics([dict(r, rel_area_err=r["raster_rel_area_err"],
+                                            abs_pct_err=r["raster_abs_pct_err"]) for r in records])
+            for method, records in mm_rows.items()
+        },
         "elapsed_s": round(time.time() - t0, 1),
         "parity_min_iou": min(parity_ious) if parity_ious else None,
         "parity_med_iou": float(np.median(parity_ious)) if parity_ious else None,
