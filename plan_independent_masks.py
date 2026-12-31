@@ -1,6 +1,7 @@
 """Report independent annotation capacity. Never select objects or inspect predictions."""
 import argparse
 import csv
+import hashlib
 import json
 import math
 from collections import Counter
@@ -27,6 +28,14 @@ def capacity(plants, counts):
                 minimum_additional_usable_objects=extra, feasible_if_all_usable=extra == 0)
 
 
+# Pin the exclusion identities for callers supplying parsed records too.
+REVIEW_IDS_SHA256 = "1475a95f12488511e669f2ea11b1ea7f078806f70c65dc8f510999f1700147fa"
+
+
+def review_digest(ids):
+    return hashlib.sha256("".join(f"{key}\n" for key in sorted(ids)).encode()).hexdigest()
+
+
 def plan(manifest, all_boxes, queue, reviews):
     plants = {m["plant_unit_id"]: m["water_status"] for m in manifest}
     if len(plants) != len(manifest):
@@ -43,8 +52,8 @@ def plan(manifest, all_boxes, queue, reviews):
         if any(row[f] != index[key][f] for f in ("image", "plant_unit_id", "water_status", "box")):
             raise ValueError(f"Box identity changed for {key}")
         seen[key] = row["status"]
-    if not seen:
-        raise ValueError("Missing development review records")
+    if review_digest(seen) != REVIEW_IDS_SHA256:
+        raise ValueError("Incomplete or changed development review IDs")
 
     def summarize(keys):
         remaining = keys - seen.keys()
@@ -71,18 +80,35 @@ def plan(manifest, all_boxes, queue, reviews):
     }
 
 
+# SHA-256 of the ordered sha256sum inventory for the frozen 8b2bcf5 cohort.
+# Update only after independent review of the entire sampling frame and exclusions.
+FRAME_SHA256 = "91805c967a37e73f3ecdef92d28d93f022e85fc1ac7391e19b4af929ab58bfe9"
+
+
+def verify_frame(root):
+    reviews = sorted((root / "complex_mask_annotations").glob("*.json"))
+    boxes = sorted((root / "box_annotations").glob("*.json"))
+    digest = hashlib.sha256()
+    for path in [*reviews, *boxes, root / "combined_study_manifest.csv"]:
+        checksum = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest.update(f"{checksum}  {path.relative_to(root).as_posix()}\n".encode())
+    if len(reviews) != 131 or digest.hexdigest() != FRAME_SHA256:
+        raise ValueError("Incomplete or changed development history or sampling frame")
+    return reviews
+
+
 def main():
     from complex_mask_annotator import balanced_queue
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     root = parser.parse_args().root
+    review_paths = verify_frame(root)
     with (root / "combined_study_manifest.csv").open(encoding="utf-8-sig") as f:
         manifest = list(csv.DictReader(f))
     boxes = root / "box_annotations"
     full = balanced_queue(manifest, boxes, 10**9, 20260729)
     queue = balanced_queue(manifest, boxes, 8, 20260729)
-    reviews = [json.loads(p.read_text()) for p in
-               sorted((root / "complex_mask_annotations").glob("*.json"))]
+    reviews = [json.loads(p.read_text()) for p in review_paths]
     print(json.dumps(plan(manifest, full, queue, reviews), indent=2))
 
 

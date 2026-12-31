@@ -1,6 +1,9 @@
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from plan_independent_masks import capacity, plan
+from plan_independent_masks import capacity, plan, review_digest, verify_frame
 
 
 class PlanningTests(unittest.TestCase):
@@ -9,6 +12,18 @@ class PlanningTests(unittest.TestCase):
                        for i in range(32)}
         self.manifest = [dict(plant_unit_id=p, water_status=t)
                          for p, t in self.plants.items()]
+
+    def test_partial_or_substituted_frame_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "combined_study_manifest.csv").write_text("synthetic")
+            reviews = root / "complex_mask_annotations"
+            reviews.mkdir()
+            for i in range(131):
+                (reviews / f"{i}.json").write_text("{}")
+                if i in (127, 130):
+                    with self.assertRaisesRegex(ValueError, "development history"):
+                        verify_frame(root)
 
     def test_total_cannot_compensate_for_plant_shortfall(self):
         counts = dict.fromkeys(self.plants, 6)
@@ -28,7 +43,10 @@ class PlanningTests(unittest.TestCase):
                  for i in range(5)]
         reviews = [dict(boxes[i], status="skipped" if i == 1 else "complete")
                    for i in (0, 1, 4)]
-        result = plan(self.manifest, boxes, boxes[:3], reviews)
+        with patch("plan_independent_masks.REVIEW_IDS_SHA256", review_digest(["0", "1", "4"])):
+            with self.assertRaisesRegex(ValueError, "review IDs"):
+                plan(self.manifest, boxes, boxes[:3], reviews[:-1])
+            result = plan(self.manifest, boxes, boxes[:3], reviews)
         self.assertEqual(result["original_random_frame"]["available"], 1)
         self.assertEqual(result["all_boxes_in_existing_images"]["available"], 2)
         self.assertEqual(result["reviews_for_128_in_expectation"], 256)
