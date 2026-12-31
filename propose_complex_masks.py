@@ -107,7 +107,7 @@ def select_complex_mask(
 
 
 def scale_box(box: np.ndarray, scale: float) -> np.ndarray:
-    if scale <= 0:
+    if not math.isfinite(scale) or scale <= 0:
         raise ValueError(f"Box prompt scale must be positive, got {scale}")
     center_x = 0.5 * (float(box[0]) + float(box[2]))
     center_y = 0.5 * (float(box[1]) + float(box[3]))
@@ -156,32 +156,20 @@ def prompted_geometry_method(
     center_component: bool,
     geometry_mode: str,
 ) -> str:
-    if (
-        math.isclose(box_prompt_scale, 1.0)
-        and not center_component
-        and geometry_mode == "convex_hull"
-    ):
-        return "convex_hull_of_prompted_mask_clipped_to_110pct_expert_box"
+    if not math.isfinite(box_prompt_scale) or box_prompt_scale <= 0:
+        raise ValueError("Box prompt scale must be finite and positive")
     parts = [geometry_mode]
     if center_component:
         parts.append("center_cc")
-    parts.append("clipped_to_110pct_expert_box")
-    parts.append(f"prompt_scale_{box_prompt_scale:.2f}")
+    parts.append("clip_margin_10pct_per_side")
+    parts.append(f"prompt_scale_{float(box_prompt_scale)!r}")
     return "_".join(parts)
 
 
-def select_prompted_mask(
-    result,
-    expert_box: np.ndarray,
-    *,
-    center_component: bool = False,
-    geometry_mode: str = "convex_hull",
-) -> dict | None:
+def prompted_polygon(mask, expert_box, center_component, geometry_mode):
+    """Clip with 10% margin on each side and extract the exported contour."""
     if geometry_mode not in {"convex_hull", "external_contour"}:
         raise ValueError(f"Unsupported geometry mode: {geometry_mode}")
-    if result.masks is None or len(result.masks.data) == 0:
-        return None
-    mask = result.masks.data[0].detach().cpu().numpy() > 0.5
     height, width = mask.shape
     box_width = expert_box[2] - expert_box[0]
     box_height = expert_box[3] - expert_box[1]
@@ -214,6 +202,24 @@ def select_prompted_mask(
         largest = max(contours, key=cv2.contourArea)
         polygon = largest.reshape(-1, 2).astype(float)
     if len(polygon) < 3:
+        return None
+    return polygon
+
+
+def select_prompted_mask(
+    result,
+    expert_box: np.ndarray,
+    *,
+    center_component: bool = False,
+    geometry_mode: str = "convex_hull",
+) -> dict | None:
+    if geometry_mode not in {"convex_hull", "external_contour"}:
+        raise ValueError(f"Unsupported geometry mode: {geometry_mode}")
+    if result.masks is None or len(result.masks.data) == 0:
+        return None
+    mask = result.masks.data[0].detach().cpu().numpy() > 0.5
+    polygon = prompted_polygon(mask, expert_box, center_component, geometry_mode)
+    if polygon is None:
         return None
     predicted_box = np.asarray([
         polygon[:, 0].min(),

@@ -69,6 +69,14 @@ class ProposalGeometryTests(unittest.TestCase):
         )
         self.assertGreater(selected["box_iou_with_expert"], 0.9)
 
+    def test_geometry_identifier_preserves_scale(self):
+        def key(scale):
+            return prompted_geometry_method(scale, True, "external_contour")
+        self.assertNotEqual(key(0.751), key(0.754))
+        for value in (float("nan"), float("inf"), 0.0):
+            with self.assertRaises(ValueError):
+                key(value)
+
     def test_scale_box_shrinks_around_center(self):
         box = np.asarray([10, 20, 30, 60], dtype=float)
         scaled = scale_box(box, 0.75)
@@ -131,11 +139,11 @@ class ProposalGeometryTests(unittest.TestCase):
         self.assertGreaterEqual(float(polygon[:, 1].min()), 17.0)
         self.assertEqual(
             prompted_geometry_method(1.0, False, "convex_hull"),
-            "convex_hull_of_prompted_mask_clipped_to_110pct_expert_box",
+            "convex_hull_clip_margin_10pct_per_side_prompt_scale_1.0",
         )
         self.assertEqual(
             prompted_geometry_method(0.75, True, "external_contour"),
-            "external_contour_center_cc_clipped_to_110pct_expert_box_prompt_scale_0.75",
+            "external_contour_center_cc_clip_margin_10pct_per_side_prompt_scale_0.75",
         )
         with self.assertRaises(ValueError):
             select_prompted_mask(
